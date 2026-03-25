@@ -1,8 +1,15 @@
 import time
 import httpx
+import logging
 
+from typing import TypeVar, Type
+from pydantic import BaseModel
 from lumina.config import settings
+from lumina.parser import build_json_prompt, parse_response, ParseError
 
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T", bound=BaseModel)
 
 class OllamaError(Exception):
     """Raised when the Ollama API returns an error."""
@@ -137,7 +144,62 @@ class OllamaClient:
                 data.get("eval_duration", 1),
             ),
         )
+    async def generate_structured(
+        self,
+        schema: Type[T],
+        task_prompt: str,
+        model: str | None = None,
+        temperature: float = 0.1,
+        max_retries: int = 3,
+    ) -> T:
+        """
+        Run inference and return a validated Pydantic object.
 
+        Automatically wraps the task prompt with JSON instructions,
+        calls the LLM, parses the response, and retries on failure.
+
+        Args:
+            schema:      Pydantic model defining the expected output shape.
+            task_prompt: The task e.g. "Analyse sentiment of: I love this!"
+            model:       Model name — defaults to settings.default_model.
+            temperature: Low temperature (0.1) improves JSON reliability.
+            max_retries: How many times to retry on parse failure.
+
+        Returns:
+            A validated instance of schema.
+
+        Raises:
+            ParseError: If all retries are exhausted.
+        """
+        # Low temperature is critical for structured output.
+        # High temperature = creative but unpredictable JSON = parse failures.
+        prompt = build_json_prompt(schema, task_prompt)
+        last_error: Exception | None = None
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                result = await self.generate(
+                    prompt=prompt,
+                    model=model,
+                    temperature=temperature,
+                )
+                # parse_response validates against schema — raises ParseError
+                # if the LLM returned something malformed.
+                return parse_response(schema, result.text)
+
+            except ParseError as e:
+                last_error = e
+                logger.warning(
+                    f"Structured parse failed (attempt {attempt}/{max_retries}): {e}"
+                )
+                if attempt < max_retries:
+                    # Slightly increase temperature on retry —
+                    # sometimes the model is stuck in a bad generation pattern
+                    temperature = min(temperature + 0.1, 0.5)
+
+        raise ParseError(
+            f"All {max_retries} attempts failed. Last error: {last_error}"
+        )
 
 class InferenceResult:
     """
